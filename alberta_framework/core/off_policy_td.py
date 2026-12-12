@@ -144,6 +144,35 @@ def _zero_if_unused(scale: Array, value: Array) -> Array:
     return jnp.where(scale == 0.0, jnp.zeros_like(value), value)
 
 
+def _finite_cancelling_dot(left: Array, right: Array) -> Array:
+    """Dot product that recovers finite results when intermediate products cancel.
+
+    Finite weights and features can still overflow float32 in the pairwise
+    products (``2e30 * 2e30``) even when their exact sum is representable:
+    opposite-sign infinities then collapse the direct dot to NaN, so a
+    transition whose prediction, TD error, and weight step are all finite
+    is rejected as if it were poisoned. Scaling both operands down by
+    powers of two keeps every product in range and rescales the sum back.
+    The direct dot is returned unchanged whenever it is already finite, so
+    ordinary predictions stay bitwise identical.
+    """
+    direct = jnp.dot(left, right)
+    all_finite = jnp.all(jnp.isfinite(left)) & jnp.all(jnp.isfinite(right))
+    scale_l = jnp.max(jnp.abs(left))
+    scale_r = jnp.max(jnp.abs(right))
+    _, exp_l = jnp.frexp(
+        jnp.where(all_finite & (scale_l > 0.0), scale_l, jnp.float32(1.0))
+    )
+    _, exp_r = jnp.frexp(
+        jnp.where(all_finite & (scale_r > 0.0), scale_r, jnp.float32(1.0))
+    )
+    shift_l = jnp.maximum(exp_l - jnp.int32(30), jnp.int32(0))
+    shift_r = jnp.maximum(exp_r - jnp.int32(30), jnp.int32(0))
+    scaled = jnp.dot(jnp.ldexp(left, -shift_l), jnp.ldexp(right, -shift_r))
+    rescaled = jnp.ldexp(scaled, shift_l + shift_r)
+    return jnp.where((~jnp.isfinite(direct)) & all_finite, rescaled, direct)
+
+
 def _array_metadata(name: str, value: object, shape: tuple[int, ...]) -> Array:
     """Require exact float32 host metadata before a value reaches JAX."""
     actual_type = type(value)
@@ -553,7 +582,7 @@ class OffPolicyTDLinearLearner:
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def _predict_jit(self, state: OffPolicyTDState, observation: Observation) -> Float[Array, " 1"]:
-        return jnp.atleast_1d(jnp.dot(state.weights, observation) + state.bias)
+        return jnp.atleast_1d(_finite_cancelling_dot(state.weights, observation) + state.bias)
 
     def update(
         self,
@@ -615,8 +644,8 @@ class OffPolicyTDLinearLearner:
 
         rho_clipped = jnp.minimum(rho_s, clip)
 
-        v_t = jnp.dot(state.weights, observation) + state.bias
-        v_next = jnp.dot(state.weights, next_observation) + state.bias
+        v_t = _finite_cancelling_dot(state.weights, observation) + state.bias
+        v_next = _finite_cancelling_dot(state.weights, next_observation) + state.bias
         td_error = reward_s + _skip_zero_scale(gamma_s, v_next) - v_t
 
         # Canonical per-decision IS trace.  Each transition's ratio enters once:
@@ -786,7 +815,7 @@ class ETDLinearLearner:
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def _predict_jit(self, state: ETDState, observation: Observation) -> Float[Array, " 1"]:
-        return jnp.atleast_1d(jnp.dot(state.weights, observation) + state.bias)
+        return jnp.atleast_1d(_finite_cancelling_dot(state.weights, observation) + state.bias)
 
     def update(
         self,
@@ -851,8 +880,8 @@ class ETDLinearLearner:
         rho_s = jnp.squeeze(rho).astype(jnp.float32)
         interest_s = jnp.squeeze(jnp.asarray(interest, dtype=jnp.float32))
 
-        v_t = jnp.dot(state.weights, observation) + state.bias
-        v_next = jnp.dot(state.weights, next_observation) + state.bias
+        v_t = _finite_cancelling_dot(state.weights, observation) + state.bias
+        v_next = _finite_cancelling_dot(state.weights, next_observation) + state.bias
         td_error = reward_s + _skip_zero_scale(gamma_s, v_next) - v_t
 
         # F_t = rho_{t-1} * gamma_t * F_{t-1} + i_t (Sutton, Mahmood & White
@@ -1052,7 +1081,7 @@ class GradientTDLinearLearner:
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def _predict_jit(self, state: GradientTDState, observation: Observation) -> Float[Array, " 1"]:
-        return jnp.atleast_1d(jnp.dot(state.weights, self._augment(observation)))
+        return jnp.atleast_1d(_finite_cancelling_dot(state.weights, self._augment(observation)))
 
     def update(
         self,
@@ -1102,16 +1131,16 @@ class GradientTDLinearLearner:
 
         phi = self._augment(observation)
         next_phi = self._augment(next_observation)
-        prediction = jnp.dot(state.weights, phi)
-        next_prediction = jnp.dot(state.weights, next_phi)
+        prediction = _finite_cancelling_dot(state.weights, phi)
+        next_prediction = _finite_cancelling_dot(state.weights, next_phi)
         td_error = reward_s + _skip_zero_scale(gamma_s, next_prediction) - prediction
 
         traces = _skip_zero_scale(
             rho_clipped,
             phi + _skip_zero_scale(state.previous_gamma * lam, state.eligibility_traces),
         )
-        secondary_dot_trace = jnp.dot(state.secondary_weights, traces)
-        secondary_dot_phi = jnp.dot(state.secondary_weights, phi)
+        secondary_dot_trace = _finite_cancelling_dot(state.secondary_weights, traces)
+        secondary_dot_phi = _finite_cancelling_dot(state.secondary_weights, phi)
 
         correction_coefficient = gamma_s * (1.0 - lam)
         scaled_secondary_trace = _skip_zero_scale(
