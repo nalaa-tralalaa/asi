@@ -151,26 +151,60 @@ def _finite_cancelling_dot(left: Array, right: Array) -> Array:
     products (``2e30 * 2e30``) even when their exact sum is representable:
     opposite-sign infinities then collapse the direct dot to NaN, so a
     transition whose prediction, TD error, and weight step are all finite
-    is rejected as if it were poisoned. Scaling both operands down by
-    powers of two keeps every product in range and rescales the sum back.
-    The direct dot is returned unchanged whenever it is already finite, so
-    ordinary predictions stay bitwise identical.
+    is rejected as if it were poisoned. A single power-of-two rescale is
+    not enough to recover the sum at large exponent spreads: with weights
+    ``[2**120, 2**120, 1]`` and features ``[2**120, -2**120, 3]`` the
+    residual product scales to ``3 * 2**-182``, underflows float32 to 0,
+    and the rescaled dot returns a wrong finite ``0.0`` instead of ``3.0``.
+    The recovery path therefore decomposes every product into mantissa and
+    exponent, sums mantissas inside 24-exponent windows (wide enough that
+    terms in a window cannot round each other away beyond float32
+    epsilon), and recombines the windows with a renormalizing accumulator
+    so residuals survive exact cancellation of the large terms across the
+    full float32 exponent spread. The direct dot is returned unchanged
+    whenever it is already finite, so ordinary predictions stay bitwise
+    identical.
     """
     direct = jnp.dot(left, right)
     all_finite = jnp.all(jnp.isfinite(left)) & jnp.all(jnp.isfinite(right))
-    scale_l = jnp.max(jnp.abs(left))
-    scale_r = jnp.max(jnp.abs(right))
-    _, exp_l = jnp.frexp(
-        jnp.where(all_finite & (scale_l > 0.0), scale_l, jnp.float32(1.0))
-    )
-    _, exp_r = jnp.frexp(
-        jnp.where(all_finite & (scale_r > 0.0), scale_r, jnp.float32(1.0))
-    )
-    shift_l = jnp.maximum(exp_l - jnp.int32(30), jnp.int32(0))
-    shift_r = jnp.maximum(exp_r - jnp.int32(30), jnp.int32(0))
-    scaled = jnp.dot(jnp.ldexp(left, -shift_l), jnp.ldexp(right, -shift_r))
-    rescaled = jnp.ldexp(scaled, shift_l + shift_r)
-    return jnp.where((~jnp.isfinite(direct)) & all_finite, rescaled, direct)
+    safe_left = jnp.where(all_finite, left, jnp.zeros_like(left))
+    safe_right = jnp.where(all_finite, right, jnp.zeros_like(right))
+    mant_l, exp_l = jnp.frexp(safe_left)
+    mant_r, exp_r = jnp.frexp(safe_right)
+    term_mantissa = mant_l * mant_r
+    nonzero = (safe_left != 0.0) & (safe_right != 0.0)
+    term_exp = jnp.where(nonzero, exp_l + exp_r, jnp.int32(-1000000))
+    max_exp = jnp.max(term_exp)
+    partials: list[Array] = []
+    for bucket in range(24):
+        base = max_exp - jnp.int32(24 * bucket)
+        in_bucket = nonzero & (term_exp <= base) & (term_exp > base - jnp.int32(24))
+        partials.append(
+            jnp.sum(
+                jnp.where(
+                    in_bucket,
+                    jnp.ldexp(term_mantissa, term_exp - base),
+                    jnp.float32(0.0),
+                )
+            )
+        )
+    acc = jnp.float32(0.0)
+    acc_base = max_exp
+    for bucket in range(24):
+        base = max_exp - jnp.int32(24 * bucket)
+        take_partial = acc == 0.0
+        acc = jnp.where(
+            take_partial,
+            partials[bucket],
+            acc + jnp.ldexp(partials[bucket], base - acc_base),
+        )
+        acc_base = jnp.where(take_partial, base, acc_base)
+        for _ in range(7):
+            renormalize = (acc != 0.0) & (jnp.abs(acc) < jnp.float32(2.0**-24))
+            acc = jnp.where(renormalize, jnp.ldexp(acc, jnp.int32(24)), acc)
+            acc_base = jnp.where(renormalize, acc_base - jnp.int32(24), acc_base)
+    recovered = jnp.ldexp(acc, acc_base)
+    return jnp.where((~jnp.isfinite(direct)) & all_finite, recovered, direct)
 
 
 def _array_metadata(name: str, value: object, shape: tuple[int, ...]) -> Array:
